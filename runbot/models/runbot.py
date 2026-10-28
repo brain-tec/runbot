@@ -76,6 +76,8 @@ class Runbot(models.AbstractModel):
         self._commit()
         self._reload_nginx()
         self._commit()
+        self._run_running_scripts(host)
+        self._commit()
         return processed
 
     def _get_build_to_assign(self):
@@ -194,6 +196,31 @@ class Runbot(models.AbstractModel):
 
         for build in killable_build:
             build._ask_kill(message='Build automatically killed, new build found.')
+
+    def _run_running_scripts(self, host):
+        now = fields.Datetime.now()
+        scripts = self.env['runbot.host.run.script'].search(['|', ('host_ids', '=', False), ('host_ids', 'in', host.ids)])
+        states_by_script = {state.script_id: state for state in scripts.state_ids.filtered(lambda s: s.host_id == host)}
+        scripts = scripts.filtered(lambda s: s not in states_by_script or not states_by_script[s].last_run or states_by_script[s].last_run + timedelta(minutes=s.interval_minutes) <= now)
+        if not scripts:
+            return
+
+        databases = host._get_builds([('local_state', '=', 'running')]).database_ids
+        for script in scripts:
+            errors = []
+            for database in databases:
+                try:
+                    with database.build_id._pg_cursor(database.name) as cr:
+                        cr.execute("SET lock_timeout = '5s'; SET statement_timeout = '60s'")
+                        script._run_python(database.build_id, database.name, cr)
+                except Exception as e:
+                    _logger.warning('Host run script %s failed on %s: %s', script.name, database.name, e)
+                    errors.append(f'{database.name}: {e}')
+            values = {'last_run': now, 'last_error': '\n'.join(errors) or False}
+            if script in states_by_script:
+                states_by_script[script].write(values)
+            else:
+                self.env['runbot.host.run.script.state'].create({'script_id': script.id, 'host_id': host.id, **values})
 
     def _reload_nginx(self):
         env = self.env

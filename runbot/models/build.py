@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import ast
+import contextlib
 import datetime
 import getpass
 import hashlib
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from dateutil import parser
 from markupsafe import Markup
+import psycopg2
 from psycopg2 import sql
 from psycopg2.extensions import TransactionRollbackError
 
@@ -1319,6 +1321,19 @@ class BuildResult(models.Model):
         """Return the repo build path"""
         self.ensure_one()
         return self.env['runbot.runbot']._path('build', self.dest, *paths)
+
+    @contextlib.contextmanager
+    def _pg_cursor(self, db_name):
+        """Cursor on a database of the build postgres, through the build socket.
+        Commit on success, rollback on error."""
+        self.ensure_one()
+        cnx = psycopg2.connect(dbname=db_name, host=self._path('pgsock'), user='postgres')
+        try:
+            with cnx:  # commit or rollback the transaction
+                with cnx.cursor() as cr:
+                    yield cr
+        finally:
+            cnx.close()
 
     def _http_log_url(self):
         return f'{self.host_id._build_url(self)}logs/'
