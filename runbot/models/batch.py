@@ -142,6 +142,10 @@ class Batch(models.Model):
                     _logger.info('Batch %s is done', self.id)
                     batch._log('Batch done')
                     batch.state = 'done'
+                    # A matched build finishing concurrently with its linking may not have sent its final
+                    # status: the finishing transaction doesn't see the new slot (not the last batch) and
+                    # the linking one doesn't see the final state. Resend it, already sent statuses are skipped.
+                    batch.slot_ids.filtered(lambda s: s.link_type == 'matched').build_id._prepare_github_status()
                     processed |= batch
         return processed
 
