@@ -1,9 +1,5 @@
 #!/bin/bash
-if pg_isready -h /var/run/postgresql > /dev/null 2>&1; then
-    echo "Skipping postgres server start, using /var/run/postgresql socket"
-    PGHOST=/var/run/postgresql
-    export PGHOST
-elif [ -n "${PGHOST:-}" ] && [ -n "${PGDATA:-}" ]; then
+if [ -n "${PGHOST:-}" ] && [ -n "${PGDATA:-}" ]; then
     mkdir -p "$PGDATA" "$PGHOST" "$ODOO_FILESTORE"
     mkdir -p /data/build/logs/
     NEEDS_INIT=false
@@ -40,7 +36,7 @@ elif [ -n "${PGHOST:-}" ] && [ -n "${PGDATA:-}" ]; then
     TIMEOUT=30  # seconds
     echo "Waiting for PostgreSQL to be ready ..."
     SECONDS=0
-    until /usr/lib/postgresql/$PG_VERSION/bin/pg_isready -h $PGHOST > /dev/null 2>&1; do
+    until /usr/lib/postgresql/$PG_VERSION/bin/pg_isready -U postgres -h $PGHOST > /dev/null 2>&1; do
         if (( SECONDS >= TIMEOUT )); then
             echo "Timed out after ${TIMEOUT}s waiting for PostgreSQL" >&2
             exit 1
