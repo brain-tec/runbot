@@ -1,7 +1,6 @@
+import ast
 import contextlib
 import datetime
-import hashlib
-import hmac
 import itertools
 import json
 import re
@@ -28,7 +27,6 @@ from utils import (
     pr_page,
     to_pr,
     part_of,
-    ensure_one,
     read_tracking_value,
     node,
     log_to_node,
@@ -101,32 +99,90 @@ def status_mode(request, env, project, repo, port, RepoType) -> Iterator[Literal
     ("%(target)s-%(stage)s", "master-staging"),
 ])
 def test_trivial_flow(env, repo, page, users, config, project, partners, status_mode, botname, staging_pattern, staging_branch):
+    m = env['ir.model'].search([('model', '=', 'runbot_merge.pull_requests')])
+    env['ir.model.fields'].create([{
+        'model_id': m.id,
+        'name': 'x_paths',
+        'ttype': 'char',
+        'store': False,
+        'compute': '''\
+for record in self:
+    # no json so use python literals
+    record['x_paths'] = str(list(record._paths()))
+'''
+    }, {
+        'model_id': m.id,
+        'name': 'x_diff',
+        'ttype': 'text',
+        'store': False,
+        'compute': '''
+for record in self:
+    record['x_diff'] = record._diff()
+'''
+    }])
+
     project.repo_ids.required_statuses = 'legal/cla,ci/runbot'
     project.staging_pattern = staging_pattern
     # create base branch
     with repo:
-        [m] = repo.make_commits(None, Commit("initial", tree={'a': 'some content'}), ref='heads/master')
+        [m] = repo.make_commits(None, Commit("initial", tree={
+            'a': 'some content\n',
+            'x': 'untouched\n',
+        }), ref='heads/master')
 
         # create PR with 2 commits
         _, c1 = repo.make_commits(
             m,
-            Commit('replace file contents', tree={'a': 'some other content'}),
-            Commit('add file', tree={'b': 'a second file'}),
+            Commit('replace file contents', tree={'a': 'some other content\n'}),
+            Commit('add file', tree={'b': 'a second file\n'}),
             ref='heads/other'
         )
         pr = repo.make_pr(title="gibberish", body="blahblah", target='master', head='other')
 
         [c2] = repo.make_commits(
             'other',
-            Commit('forgot a bit', tree={'whee': 'kjfdsh'}),
+            Commit('forgot a bit', tree={'whee': 'kjfdsh\n'}),
             ref='heads/other',
             make=False,
         )
 
     pr_id = to_pr(env, pr)
+    pr_head = repo.commit(pr_id.head)
     assert pr_id.state == 'opened'
     env.run_crons()
     assert pr.comments == [(botname, seen(env, pr))]
+    sts = repo.statuses(pr_head)
+    assert sts.keys() == {'mergebot'}
+    assert sts['mergebot']['state'] == 'failure'
+    assert sts['mergebot']['description'] == 'Waiting for statuses. Waiting for approval.'
+    assert ast.literal_eval(pr_id.x_paths) == [
+        (None, 'a'),
+        (None, 'b'),
+        (None, 'whee'),
+    ]
+    assert pr_id.x_diff == matches("""\
+diff --git a/a b/a
+index $$
+--- a/a
++++ b/a
+@@ -1 +1 @@
+-some content
++some other content
+diff --git a/b b/b
+new file mode 100644
+index $$
+--- /dev/null
++++ b/b
+@@ -0,0 +1 @@
++a second file
+diff --git a/whee b/whee
+new file mode 100644
+index $$
+--- /dev/null
++++ b/whee
+@@ -0,0 +1 @@
++kjfdsh
+""")
 
     pr_dashboard = pr_page(page, pr)
     s = pr_dashboard.cssselect('.alert-info > ul > li')
@@ -145,6 +201,13 @@ def test_trivial_flow(env, repo, page, users, config, project, partners, status_
         repo.post_status(c2, 'success', 'ci/runbot')
     env.run_crons()
     assert pr_id.state == 'validated'
+    sts = repo.statuses(pr_head)
+    if status_mode == 'runbot':  # "runbot" does not set commit statuses
+        assert sts.keys() == {'mergebot'}
+    else:
+        assert sts.keys() == {'mergebot', 'legal/cla', 'ci/runbot'}
+    assert sts['mergebot']['state'] == 'failure'
+    assert sts['mergebot']['description'] == 'Waiting for approval.'
 
     s = pr_page(page, pr).cssselect('.alert-info > ul > li')
     assert [it.get('class') for it in s] == ['fail', 'fail', 'ok'],\
@@ -157,7 +220,11 @@ def test_trivial_flow(env, repo, page, users, config, project, partners, status_
 
     with repo:
         pr.post_comment('hansen r+ rebase-merge', config['role_reviewer']['token'])
-    assert pr_id.state == 'ready'
+    assert 'ready' == pr_id.state
+    env.run_crons()
+    sts = repo.statuses(pr_head)
+    assert sts['mergebot']['state'] == 'success'
+    assert sts['mergebot']['description'] == 'Ready.'
 
     # can't check labels here as running the cron will stage it
     env.run_crons()
@@ -169,6 +236,11 @@ def test_trivial_flow(env, repo, page, users, config, project, partners, status_
         'repository': repo.name,
         'number': pr_id.number,
     }]
+    assert ast.literal_eval(pr_id.x_paths) == [
+        (None, 'a'),
+        (None, 'b'),
+        (None, 'whee'),
+    ]
 
     with repo:
         repo.post_status(staging_branch, 'success', 'ci/runbot', target_url='http://foo.com/pog')
@@ -194,16 +266,17 @@ def test_trivial_flow(env, repo, page, users, config, project, partners, status_
         assert e.text_content().strip() == f'{repo.name}: {status}'
 
     assert st.state == 'success'
-    assert pr_id.state == 'merged'
+    assert 'merged' == pr_id.state
     assert pr_page(page, pr).cssselect('.alert-success')
 
     master = repo.commit('heads/master')
     # with default-rebase, only one parent is "known"
     assert master.parents[0] == m
     assert repo.read_tree(master) == {
-        'a': 'some other content',
-        'b': 'a second file',
-        'whee': 'kjfdsh',
+        'a': 'some other content\n',
+        'b': 'a second file\n',
+        'whee': 'kjfdsh\n',
+        'x': 'untouched\n',
     }
     assert master.message == "gibberish\n\nblahblah\n\ncloses {repo.name}#1"\
                              "\n\nSigned-off-by: {reviewer.formatted_email}"\
@@ -2957,7 +3030,9 @@ class TestUnknownPR:
         env.run_crons()
 
         # assume an unknown but ready PR: we don't know the PR or its head commit
-        to_pr(env, prx).unlink()
+        pr_id = to_pr(env, prx)
+        pr_url = pr_id.url
+        pr_id.unlink()
         env['runbot_merge.commit'].search([('sha', '=', prx.head)]).unlink()
 
         # reviewer reviewers
@@ -2976,16 +3051,27 @@ class TestUnknownPR:
         env.run_crons()
         assert not Fetch.search([('repository', '=', repo.name), ('number', '=', prx.number)])
 
-        if status_mode != 'runbot':
-            c = env['runbot_merge.commit'].search([('sha', '=', prx.head)])
-            assert json.loads(c.statuses) == {
-                'default': {
-                    'state': 'success',
-                    'target_url': 'http://example.org/wheee',
-                    'description': None,
-                    'updated_at': matches("$$"),
-                }
+        expected_statuses = {
+            'mergebot': {
+                'state': 'failure',
+                'target_url': pr_url,
+                'updated_at': matches("$$"),
             }
+        }
+        if status_mode == 'runbot':
+            expected_statuses['mergebot']['description'] \
+                = "Waiting for statuses. Waiting for approval."
+        else:
+            expected_statuses['mergebot']['description'] \
+                = "Waiting for approval."
+            expected_statuses['default'] = {
+                'state': 'success',
+                'target_url': 'http://example.org/wheee',
+                'description': None,
+                'updated_at': matches("$$"),
+            }
+        c = env['runbot_merge.commit'].search([('sha', '=', prx.head)])
+        assert json.loads(c.statuses) == expected_statuses
         assert prx.comments == [
             (botname, seen(env, prx)),
             (users['reviewer'], 'hansen r+'),
@@ -3248,6 +3334,12 @@ Currently available commands:
 |`default`|stages the PR normally|
 |`priority`|tries to stage this PR first, then adds `default` PRs if the staging has room|
 |`alone`|stages this PR only with other PRs of the same priority|
+|`fw-priority=none`|resets to the project&#39;s configuration|
+|`fw-priority=keep`|forces the FW to have the same priority as its parent|
+|`fw-priority=nice`|sets the FW to only if there&#39;s room in the batch after `default` PRs|
+|`fw-priority=default`|stages the FW normally|
+|`fw-priority=priority`|tries to stage the FW first, then adds `default` PRs if the staging has room|
+|`fw-priority=alone`|stages this FW only with other PRs of the same priority|
 |`cancel=staging`|automatically cancels the current staging when this PR becomes ready|
 |`check`|fetches or refreshes PR metadata, resets mergebot state|
 |`remindme:<branch>=<message>`|When the PR gets forward-ported to &lt;branch&gt;, ping you with &lt;message&gt;. &lt;message&gt; can be quoted if it needs spaces.|
@@ -3283,6 +3375,12 @@ Currently available commands:
 |`default`|stages the PR normally|
 |`priority`|tries to stage this PR first, then adds `default` PRs if the staging has room|
 |`alone`|stages this PR only with other PRs of the same priority|
+|`fw-priority=none`|resets to the project&#39;s configuration|
+|`fw-priority=keep`|forces the FW to have the same priority as its parent|
+|`fw-priority=nice`|sets the FW to only if there&#39;s room in the batch after `default` PRs|
+|`fw-priority=default`|stages the FW normally|
+|`fw-priority=priority`|tries to stage the FW first, then adds `default` PRs if the staging has room|
+|`fw-priority=alone`|stages this FW only with other PRs of the same priority|
 |`cancel=staging`|automatically cancels the current staging when this PR becomes ready|
 |`check`|fetches or refreshes PR metadata, resets mergebot state|
 |`remindme:<branch>=<message>`|When the PR gets forward-ported to &lt;branch&gt;, ping you with &lt;message&gt;. &lt;message&gt; can be quoted if it needs spaces.|

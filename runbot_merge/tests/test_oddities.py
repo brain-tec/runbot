@@ -356,6 +356,12 @@ Currently available commands for @{user}:
 |`default`|stages the PR normally|
 |`priority`|tries to stage this PR first, then adds `default` PRs if the staging has room|
 |`alone`|stages this PR only with other PRs of the same priority|
+|`fw-priority=none`|resets to the project&#39;s configuration|
+|`fw-priority=keep`|forces the FW to have the same priority as its parent|
+|`fw-priority=nice`|sets the FW to only if there&#39;s room in the batch after `default` PRs|
+|`fw-priority=default`|stages the FW normally|
+|`fw-priority=priority`|tries to stage the FW first, then adds `default` PRs if the staging has room|
+|`fw-priority=alone`|stages this FW only with other PRs of the same priority|
 {skip}\
 |`cancel=staging`|automatically cancels the current staging when this PR becomes ready|
 |`check`|fetches or refreshes PR metadata, resets mergebot state|
@@ -374,6 +380,10 @@ Currently available commands for @{user}:
 |`fw=no`|does not forward-port this PR|
 |`fw=default`|forward-ports this PR normally|
 |`up to <branch>`|only ports this PR forward to the specified branch (included)|
+|`nice`|only stages the PR if there&#39;s room in the batch after `default` PRs|
+|`fw-priority=none`|resets to the project&#39;s configuration|
+|`fw-priority=keep`|forces the FW to have the same priority as its parent|
+|`fw-priority=nice`|sets the FW to only if there&#39;s room in the batch after `default` PRs|
 |`check`|fetches or refreshes PR metadata, resets mergebot state|
 |`remindme:<branch>=<message>`|When the PR gets forward-ported to &lt;branch&gt;, ping you with &lt;message&gt;. &lt;message&gt; can be quoted if it needs spaces.|
 
@@ -753,3 +763,46 @@ def test_sync_commits_count(port, env, project, repo, users, config) -> None:
     assert not pr_id.squash
     env.run_crons()
     assert pr_id.squash
+
+def test_automation_crash(env, project, repo, users, config) -> None:
+    selection = env['ir.model.fields.selection'].search([
+        ('value', '=', 'failure'),
+        ('field_id.name', '=', 'state'),
+        ('field_id.model', '=', 'runbot_merge.stagings')
+    ])
+    auto = env['base.automation'].create({
+        'name': 'error',
+        'trigger': 'on_state_set',
+        'model_id': selection.field_id.model_id.id,
+        'trigger_field_ids': selection.field_id.ids,
+        'trg_selection_field_id': selection.id,
+        'filter_pre_domain': [('state', '=', 'pending')],
+        'filter_domain': [('state', '=', 'failure')],
+        'action_server_ids': [(0, 0, {
+            'name': "error",
+            'state': 'code',
+            'model_id': selection.field_id.model_id.id,
+            'code': '1/0',
+        })]
+    })
+
+    with repo:
+        [m] = repo.make_commits(None, Commit('initial', tree={'m': 'm'}), ref='heads/master')
+
+        repo.make_commits(m, Commit('thing1', tree={}), ref='heads/other1')
+        pr1 = repo.make_pr(target='master', head='other1')
+        repo.post_status(pr1.head, 'success')
+        pr1.post_comment('hansen r+', config['role_reviewer']['token'])
+    env.run_crons()
+
+    with repo:
+        repo.post_status('staging.master', 'failure')
+    env.run_crons()
+
+    st = env['runbot_merge.stagings'].search([], context={'active_test': False})
+    assert st and st.state == 'failure'
+
+    assert auto.message_ids.mapped('body') == [
+        "<p>Crashed on runbot_merge.stagings(1,): division by zero</p>",
+        "<p>Automation Rule created</p>",
+    ]

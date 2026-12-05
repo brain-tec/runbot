@@ -20,13 +20,15 @@ from collections.abc import Iterable, Iterator
 from enum import IntEnum
 from functools import reduce
 from operator import itemgetter
+from subprocess import CompletedProcess
+from typing import Any
 
 import psycopg2.errors
 import werkzeug
 import werkzeug.urls
 from markupsafe import Markup, escape
 
-from odoo import Command, api, fields, models, tools
+from odoo import Command, api, fields, models, tools, addons
 from odoo.addons.base.controllers.rpc import OdooMarshaller
 from odoo.exceptions import UserError, ValidationError
 from odoo.osv import expression
@@ -99,7 +101,7 @@ class Repository(models.Model):
 
     sequence = fields.Integer(default=50, group_operator=None)
     name = fields.Char(required=True)
-    project_id = fields.Many2one('runbot_merge.project', required=True, index=True)
+    project_id = fields.Many2one('runbot_merge.project', required=True, index=True, ondelete="cascade")
     status_ids = fields.One2many('runbot_merge.repository.status', 'repo_id', string="Required Statuses")
 
     group_id = fields.Many2one('res.groups', default=lambda self: self.env.ref('base.group_user'))
@@ -318,7 +320,7 @@ class Branch(models.Model):
     id: int
 
     name = fields.Char(required=True)
-    project_id = fields.Many2one('runbot_merge.project', required=True, index=True)
+    project_id = fields.Many2one('runbot_merge.project', required=True, index=True, ondelete="cascade")
 
     active_staging_id = fields.Many2one(
         'runbot_merge.stagings', compute='_compute_active_staging', store=True, index=True,
@@ -448,9 +450,9 @@ class PullRequests(models.Model):
     id: int
     display_name: str
 
-    target = fields.Many2one('runbot_merge.branch', required=True, index=True, tracking=True)
+    target = fields.Many2one('runbot_merge.branch', required=True, index=True, tracking=True, ondelete='cascade')
     target_sequence = fields.Integer(related='target.sequence')
-    repository = fields.Many2one('runbot_merge.repository', required=True)
+    repository = fields.Many2one('runbot_merge.repository', required=True, ondelete='cascade')
     project = fields.Many2one(related='repository.project_id')
     # NB: check that target & repo have same project & provide project related?
 
@@ -1010,6 +1012,19 @@ For your own safety I've ignored *everything in your entire comment*.
                     delegates.write({'delegate_reviewer': [(4, self.id, 0)]})
                 case commands.Priority():
                     self.batch_id.priority = str(command)
+                case commands.FwPriority() as cmd:
+                    batch = self.batch_id
+                    match cmd:
+                        case commands.FwPriority.NONE:
+                            self.env.add_to_compute(batch._fields['fw_priority'], batch)
+                            batch.descendants().priority = batch.fw_priority
+                        case commands.FwPriority.KEEP:
+                            batch.fw_priority = batch.priority
+                            batch.descendants().priority = batch.priority
+                        case rest:
+                            batch.fw_priority = rest
+                            batch.descendants().priority = rest
+
                 case commands.SkipChecks():
                     self.batch_id.skipchecks = True
                     self.reviewed_by = author
@@ -1392,8 +1407,12 @@ For your own safety I've ignored *everything in your entire comment*.
         # temporarily on the same head, or on the same head with different
         # targets
         updateable = self.filtered(lambda p: not p.merge_date)
-        updateable.statuses = statuses or '{}'
+        update = json.loads(statuses or '{}')
         for pr in updateable:
+            st = json.loads(pr.statuses)
+            st.update(update)
+            pr.statuses = json.dumps(st)
+
             if pr.status == "failure":
                 for ci, status in pr.expected_statuses():
                     if status['state'] in ('error', 'failure'):
@@ -1409,10 +1428,11 @@ For your own safety I've ignored *everything in your entire comment*.
         the overrides as *fields* can be recursive, but...
         """
         if 'overrides' in fnames:
-            descendants_or_self = self.concat(*self._iter_descendants())
-            self.env.add_to_compute(self._fields['status'], descendants_or_self)
-            self.env.add_to_compute(self._fields['statuses_full'], descendants_or_self)
-            self.env.add_to_compute(self._fields['state'], descendants_or_self)
+            for pr in self:
+                descendants_or_self = pr.concat(*pr._iter_descendants())
+                self.env.add_to_compute(self._fields['status'], descendants_or_self)
+                self.env.add_to_compute(self._fields['statuses_full'], descendants_or_self)
+                self.env.add_to_compute(self._fields['state'], descendants_or_self)
         super().modified(fnames, create, before)
 
     applicable_statuses = fields.Many2many(
@@ -1464,6 +1484,7 @@ For your own safety I've ignored *everything in your entire comment*.
     )
     def _compute_state(self):
         for pr in self:
+            oldstate = pr.state
             if pr.closed:
                 pr.state = "closed"
             elif pr.batch_id.merge_date:
@@ -1475,7 +1496,8 @@ For your own safety I've ignored *everything in your entire comment*.
             else:
                 states = ("opened", "approved", "validated", "ready")
                 pr.state = states[bool(pr.reviewed_by) | ((pr.status == "success") << 1)]
-
+            if pr.state != oldstate:
+                pr.env['runbot_merge.pull_requests.status'].create({'pr_id': pr.id})
 
     def _notify_ci_new_failure(self, ci, st):
         prev = json.loads(self.previous_failure)
@@ -1483,23 +1505,6 @@ For your own safety I've ignored *everything in your entire comment*.
             prev[ci] = st
             self.previous_failure = json.dumps(prev)
             self._notify_ci_failed(ci)
-
-    def _notify_merged(self, gh, payload):
-        deployment = gh('POST', 'deployments', json={
-            'ref': self.head, 'environment': 'merge',
-            'description': f"Merge {self.display_name} into {self.target.name}",
-            'task': 'merge',
-            'auto_merge': False,
-            'required_contexts': [],
-        }).json()
-        gh('POST', 'deployments/{}/statuses'.format(deployment['id']), json={
-            'state': 'success',
-            'target_url': 'https://github.com/{}/commit/{}'.format(
-                self.repository.name,
-                payload['sha'],
-            ),
-            'description': f"Merged {self.display_name} in {self.target.name} at {payload['sha']}"
-        })
 
     def _statuses_equivalent(self, a, b):
         """ Check if two statuses are *equivalent* meaning the description field
@@ -2322,6 +2327,59 @@ For your own safety I've ignored *everything in your entire comment*.
             p.repository.id,
         ))
 
+    def _diff_head(self, r: git.Repo[CompletedProcess[bytes]]) -> str:
+        """Resolve the "reference" commit to diff against (not merge base),
+        either the last staging's heads for this PR's repo or the current target
+        head, ensures both the PR head and the reference head are available
+        locally, and returns the resolved head
+        """
+        # grab the latest staging on `target`
+        st = self.env['runbot_merge.stagings'] \
+            .with_context(active_test=False) \
+            .search([('target', '=', self.target.id)], order="staged_at desc", limit=1)
+        target_head = st.heads.filtered(lambda h: h.repository_id == self.repository).commit_id.sha
+        if target_head:
+            # make sure we have the heads of the PR and the last staging locally
+            presence = r.with_config(input=f"{self.head}\n{target_head}\n".encode()).cat_file(batch_check=True)
+            if missing := [
+                oid.decode()
+                for line in presence.stdout.splitlines(keepends=False)
+                if (oid := line.removesuffix(b" missing")) != line
+            ]:
+                r.fetch_heads(self.repository, *missing)
+            return target_head
+
+        # fallback: resolve head of target branch
+        return next(
+            h for h in r.fetch_heads(self.repository, f'refs/heads/{self.target.name}', self.head)
+            if h != self.head
+        )
+
+    def _paths(self) -> Iterator[tuple[str | None, str]]:
+        r = git.get_local(self.repository).stdout().check(True)
+        target_head = self._diff_head(r)
+
+        listing = r.diff_tree("--name-status", "-r", "-C", "-M", "--merge-base", target_head, self.head)
+        for line in listing.stdout.splitlines(keepends=False):
+            path: bytes
+            match line.split(b"\t"):
+                # A, M, D, T
+                case [_, path]:
+                    yield None, path.decode()
+                # R<sim>, C<sim>
+                case [_, old, new]:
+                    yield old.decode(), new.decode()
+
+    def _diff(self, *paths) -> str:
+        r = git.get_local(self.repository).stdout().check(True)
+        target_head = self._diff_head(r)
+
+        return r.text().diff_tree(
+            '--patch',
+            '--merge-base', target_head, self.head,
+            *paths,
+        ).stdout
+
 
 def required_statuses(staging):
     # map of commit_oid: statuses
@@ -2393,7 +2451,7 @@ class StagingCommits(models.Model):
                    "commit, never a uniquifier"
     _log_access = False
 
-    staging_id = fields.Many2one('runbot_merge.stagings', required=True)
+    staging_id = fields.Many2one('runbot_merge.stagings', required=True, ondelete="cascade")
     commit_id = fields.Many2one('runbot_merge.commit', index=True, required=True)
     repository_id = fields.Many2one('runbot_merge.repository', required=True)
 
@@ -2418,7 +2476,7 @@ class StagingHeads(models.Model):
                    "uniquifier (discarded on success)"
     _log_access = False
 
-    staging_id = fields.Many2one('runbot_merge.stagings', required=True)
+    staging_id = fields.Many2one('runbot_merge.stagings', required=True, ondelete="cascade")
     commit_id = fields.Many2one('runbot_merge.commit', index=True, required=True)
     repository_id = fields.Many2one('runbot_merge.repository', required=True)
 
@@ -2554,7 +2612,7 @@ class Commit(models.Model):
         else:
             dec = statuses_decompressor
 
-        for commit in self:
+        for commit in self.with_context(bin_size=False):
             if commit.statuses_compressed:
                 d = dec.copy()
                 commit.statuses = (d.decompress(commit.statuses_compressed) + d.flush()).decode()
@@ -2568,7 +2626,7 @@ class Commit(models.Model):
                 comp = statuses_compressor = zlib.compressobj(level=9, memLevel=9, wbits=-15, zdict=f.read())
         else:
             comp = statuses_compressor
-        for commit in self:
+        for commit in self.with_context(bin_size=False):
             if commit.statuses and commit.statuses != '{}':
                 c = comp.copy()
                 commit.statuses_compressed = c.compress(commit.statuses.encode()) + c.flush()
@@ -2610,6 +2668,7 @@ class Stagings(models.Model):
 
     staged_at = fields.Datetime(default=fields.Datetime.now, index=True)
     staging_end = fields.Datetime(store=True)
+    staged_at_relative = fields.Float(compute='_compute_duration')
     staging_duration = fields.Float(compute='_compute_duration')
     timeout_limit = fields.Datetime(store=True, compute='_compute_timeout_limit')
     reason = fields.Text("Reason for final state (if any)", tracking=True)
@@ -2632,7 +2691,10 @@ class Stagings(models.Model):
     @api.depends('staged_at', 'staging_end')
     def _compute_duration(self):
         for s in self:
-            s.staging_duration = ((s.staging_end or fields.Datetime.now()) - s.staged_at).total_seconds()
+            s.staged_at_relative = (fields.Datetime.now() - s.staged_at).total_seconds()
+            s.staging_duration = \
+                (s.staging_end - s.staged_at).total_seconds() if s.staging_end \
+                else s.staged_at_relative
 
     @api.depends('target.name', 'state', 'reason')
     def _compute_display_name(self):

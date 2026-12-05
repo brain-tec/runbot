@@ -1,7 +1,7 @@
 import datetime
 import secrets
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, parse_qsl
 
 import jwt
 import requests
@@ -130,14 +130,14 @@ class Connector(models.Model):
                             }
                         )
                         r.raise_for_status()
-                        response = r.json()
+                        response = dict(parse_qsl(r.text))
                         # same as IAT, adjust by about 10mn to limit risk of a
                         # token expiring in the middle of an operation
                         expiry = fields.Datetime.now() + datetime.timedelta(
-                            response['expires_in'] - 600,
+                            seconds=int(response['expires_in']) - 600,
                         )
                         slef.write({
-                            'access_token': response['access_token'],
+                            'auth_token': response['access_token'],
                             'refresh_token': response['refresh_token'],
                             'auth_expires_at': expiry,
                         })
@@ -205,7 +205,6 @@ class AppWizard(models.TransientModel):
     _name = 'runbot_merge.github_connector.appwizard'
     _description = 'Github App Wizard'
 
-    project_id = fields.Many2one('runbot_merge.project')
     secret = fields.Char(required=True, default=lambda _: secrets.token_hex(8))
 
     def open(self):
