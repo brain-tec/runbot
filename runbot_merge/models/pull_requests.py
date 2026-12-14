@@ -21,7 +21,6 @@ from enum import IntEnum
 from functools import reduce
 from operator import itemgetter
 from subprocess import CompletedProcess
-from typing import Any
 
 import psycopg2.errors
 import werkzeug
@@ -1484,7 +1483,6 @@ For your own safety I've ignored *everything in your entire comment*.
     )
     def _compute_state(self):
         for pr in self:
-            oldstate = pr.state
             if pr.closed:
                 pr.state = "closed"
             elif pr.batch_id.merge_date:
@@ -1496,8 +1494,6 @@ For your own safety I've ignored *everything in your entire comment*.
             else:
                 states = ("opened", "approved", "validated", "ready")
                 pr.state = states[bool(pr.reviewed_by) | ((pr.status == "success") << 1)]
-            if pr.state != oldstate:
-                pr.env['runbot_merge.pull_requests.status'].create({'pr_id': pr.id})
 
     def _notify_ci_new_failure(self, ci, st):
         prev = json.loads(self.previous_failure)
@@ -1597,7 +1593,7 @@ For your own safety I've ignored *everything in your entire comment*.
                         )
                     )
         if not to_create:
-            return old
+            return old.with_context(created_partial=set())
 
         new = super().create(to_create)
         for pr in new:
@@ -1612,12 +1608,6 @@ For your own safety I've ignored *everything in your entire comment*.
             c = self.env['runbot_merge.commit'].search([('sha', '=', pr.head)])
             pr._validate(c.statuses)
 
-            if pr.open:
-                self.env.ref('runbot_merge.pr.created')._send(
-                    repository=pr.repository,
-                    pull_request=pr.number,
-                    format_args={'pr': pr},
-                )
             # added a new PR to an already forward-ported batch: immediately
             # port forward to complete the genealogy
             if not pr.source_id and (child_batch := self.env['runbot_merge.batch'].search([
@@ -1635,9 +1625,10 @@ For your own safety I've ignored *everything in your entire comment*.
                         'pr_id': pr.id,
                     })
 
-        new = iter(new)
+        new_it = iter(new)
         old = iter(old)
-        return self.browse(next(new).id if c else next(old).id for c in created)
+        return self.browse(next(new_it).id if c else next(old).id for c in created)\
+            .with_context(created_partial=set(new.ids))
 
     def _from_gh(self, description, author=None, branch=None, repo=None, **kwargs):
         if repo is None:
@@ -2374,6 +2365,8 @@ For your own safety I've ignored *everything in your entire comment*.
         r = git.get_local(self.repository).stdout().check(True)
         target_head = self._diff_head(r)
 
+        if paths and paths[0] != '--':
+            paths = ('--', *paths)
         return r.text().diff_tree(
             '--patch',
             '--merge-base', target_head, self.head,
@@ -2558,8 +2551,8 @@ class Commit(models.Model):
                 c.to_check = False
                 c.flush_recordset(['to_check'])
                 if pr:
-                    pr._validate(c.statuses)
                     pr._track_set_log_message(html_escape(f"statuses changed on {sha}"))
+                    pr._validate(c.statuses)
 
                 if stagings:
                     stagings._notify(c)
@@ -2925,14 +2918,6 @@ class Stagings(models.Model):
         _logger.info("Staging %s failed: %s", self, message)
         prs = prs or self.batch_ids.prs
         prs._track_set_log_message(f'staging {self.id} failed: {message}')
-        prs.error = True
-        for pr in prs:
-           self.env.ref('runbot_merge.pr.staging.fail')._send(
-               repository=pr.repository,
-               pull_request=pr.number,
-               format_args={'pr': pr, 'message': message},
-           )
-
         if not self.target.split_ids:
             self.source_id.likely_false_positive = False
         self.write({
@@ -2940,6 +2925,7 @@ class Stagings(models.Model):
             'state': 'failure',
             'reason': message,
         })
+        prs.error = True
         match self.target.on_fail:
             case 'nothing':
                 pass
@@ -2961,10 +2947,25 @@ class Stagings(models.Model):
         return True
 
     def try_splitting(self):
-        batches = len(self.batch_ids)
-        if batches > 1:
-            midpoint = math.ceil(batches / 2)
-            h, t = self.batch_ids[:midpoint], self.batch_ids[midpoint:]
+        # if any batch got blocked (failed), assume that's where the error was
+        if blocked := self.batch_ids.filtered('blocked'):
+            _logger.info(
+                "Staging %s failed: assumed caused by now-blocked %s, restage rest",
+                self,
+                blocked,
+            )
+            self.write({
+                'active': False,
+                'state': 'failure',
+                'reason': self.reason,
+                'likely_false_positive': False,
+            })
+            return False
+
+        batches = self.batch_ids
+        if len(batches) > 1:
+            midpoint = math.ceil(len(batches) / 2)
+            h, t = batches[:midpoint], batches[midpoint:]
             # NB: batches remain attached to their original staging
             sh, st = self.env['runbot_merge.split'].create([{
                 'target': self.target.id,
@@ -3007,7 +3008,7 @@ class Stagings(models.Model):
             if not reason:
                 continue
 
-            pr = next((pr for pr in self.batch_ids.prs if pr.repository == head.repository_id), None)
+            pr = next((pr for pr in batches.prs if pr.repository == head.repository_id), None)
 
             status = statuses[reason]
             viewmore = ''
