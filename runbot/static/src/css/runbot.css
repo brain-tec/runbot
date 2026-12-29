@@ -363,3 +363,74 @@ expander-button.card-header:hover {
 .text-bg-color_5 {
 	--runbot-tag-color: #5221b8;
 }
+
+html:has(.o_diff) {
+	scroll-padding-top: 5rem;
+	overflow-anchor: none;
+}
+
+.o_diff {
+	--runbot-diff-bar-height: 2rem;
+	background-color: #223;
+	color: #ddd;
+}
+
+.o_diff_commit {
+	margin-bottom: 25px;
+
+	&.o_diff_folded {
+		margin-bottom: 1px;
+	}
+}
+
+.o_diff_commit_bar, .o_diff_file_bar {
+	position: sticky;
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	height: var(--runbot-diff-bar-height);
+	padding: 0 0.5rem;
+
+	a {
+		color: inherit;
+	}
+}
+
+.o_diff_commit_bar {
+	top: 0;
+	z-index: 2;
+	background-color: #446;
+}
+
+.o_diff_file_bar {
+	top: var(--runbot-diff-bar-height);
+	z-index: 1;
+	background-color: #334;
+}
+
+.o_diff_text, .o_diff_file_bar {
+	font-family: SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.o_diff_text {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.o_diff_add {
+	color: #afa;
+}
+
+.o_diff_remove {
+	color: #faa;
+}
+
+.o_diff_folded {
+	> :not(:first-child) {
+		display: none;
+	}
+
+	> :first-child .o_diff_toggle .fa {
+		transform: rotate(-90deg);
+	}
+}

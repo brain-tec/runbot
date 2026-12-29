@@ -1,6 +1,9 @@
 
 import datetime
+import hashlib
+import re
 import subprocess
+import textwrap
 
 from ..common import os, RunbotException, make_github_session, s2human_long, transactioncache
 import shutil
@@ -11,6 +14,11 @@ from odoo.exceptions import ValidationError
 import logging
 
 _logger = logging.getLogger(__name__)
+
+SHOW_COMMIT_RE = re.compile(r'^(?:commit )?(?=[0-9a-f]{40}$)', re.MULTILINE)
+SHOW_FILE_RE = re.compile(r'^(?=diff --(?:git|cc|combined) )', re.MULTILINE)
+SHOW_FILE_NAME_RE = re.compile(r'diff --(?:git "?a/.* "?b/|cc |combined )(.*?)"?$')
+SHOW_PR_RE = re.compile(r'^\s*(?:closes|part-of:) ([\w.-]+/[\w.-]+)#(\d+)', re.MULTILINE | re.IGNORECASE)
 
 
 class Commit(models.Model):
@@ -287,6 +295,47 @@ class CommitLink(models.Model):
     def _compute_tree_hash(self):
         for link in self:
             link.tree_hash = link.commit_id.tree_hash
+
+    def _parse_git_show(self, output):
+        self.ensure_one()
+        base_url = f'https://github.com/{self.commit_id.repo_id.main_remote_id.short_name}/commit'
+        commits = []
+        for commit_text in SHOW_COMMIT_RE.split(output)[1:]:
+            description, *files_text = SHOW_FILE_RE.split(commit_text)
+            headers, _, message = description.partition('\n\n')
+            name, *headers = headers.split('\n')
+            headers = dict(header.split(':', 1) for header in headers if ':' in header)
+            title, _, body = textwrap.dedent(message).strip().partition('\n')
+            pr = SHOW_PR_RE.search(message)
+            url = f'{base_url}/{name}'
+            files = [self._parse_git_show_file(file_text, url) for file_text in files_text]
+            commits.append({
+                'name': name,
+                'url': url,
+                'author': headers.get('Author', '').rsplit(' <', 1)[0].strip(),
+                'date': headers.get('Date', '').strip(),
+                'title': title,
+                'body': body.strip(),
+                'pr_name': pr and f'{pr[1]}#{pr[2]}',
+                'pr_url': pr and f'https://github.com/{pr[1]}/pull/{pr[2]}',
+                'files': files,
+                'add': sum(file['add'] for file in files),
+                'remove': sum(file['remove'] for file in files),
+            })
+        return commits
+
+    def _parse_git_show_file(self, file_text, commit_url):
+        header, *lines = file_text.strip('\n').split('\n')
+        name_match = SHOW_FILE_NAME_RE.match(header)
+        name = name_match[1] if name_match else header
+        first_hunk = next((i for i, line in enumerate(lines) if line.startswith('@@')), len(lines))
+        return {
+            'name': name,
+            'url': f'{commit_url}#diff-{hashlib.sha256(name.encode()).hexdigest()}',
+            'lines': lines,
+            'add': sum(line.startswith('+') for line in lines[first_hunk:]),
+            'remove': sum(line.startswith('-') for line in lines[first_hunk:]),
+        }
 
     @api.model
     def _gc_diff(self, delta_days=180):
